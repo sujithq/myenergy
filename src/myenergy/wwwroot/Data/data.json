@@ -510192,7 +510192,7 @@
         "pres": 1037,
         "tsun": 0
       },
-      "M": false,
+      "M": true,
       "AS": {
         "P": 0,
         "U": 0,
@@ -511009,15 +511009,15 @@
       "J": false,
       "S": false,
       "MS": {
-        "tavg": 0,
-        "tmin": 0,
-        "tmax": 0,
-        "prcp": 0,
+        "tavg": 8.7,
+        "tmin": 7.9,
+        "tmax": 9.7,
+        "prcp": 8.9,
         "snow": 0,
         "wdir": 0,
-        "wspd": 0,
-        "wpgt": 0,
-        "pres": 0,
+        "wspd": 18.7,
+        "wpgt": 38.9,
+        "pres": 1013.7,
         "tsun": 0
       },
       "M": false,
