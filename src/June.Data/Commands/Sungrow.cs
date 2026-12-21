@@ -4,7 +4,6 @@ using June.Data.Commands.Settings;
 using Microsoft.Extensions.Options;
 using myenergy.Common;
 using myenergy.Common.Extensions;
-using NodaTime;
 using Spectre.Console.Cli;
 using System.Text.Json;
 
@@ -60,12 +59,63 @@ namespace Sungrow.Data.Commands
 
     public class SungrowRunCommand : BaseRunCommand<SungrowRunSettings, SungrowSettings>
     {
+        private const string AbnormalNetworkResultCode = "E903";
+        private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)];
+        private static readonly TimeSpan RequestInterval = TimeSpan.FromMilliseconds(500);
+
         public SungrowRunCommand(IOptions<SungrowSettings> settings, IScraper scraper) : base(settings)
         {
             Scraper = scraper;
         }
 
         public IScraper Scraper { get; }
+
+        private JsonDocument? RequestWithRetry(Func<Task<JsonDocument?>> request, CancellationToken ct)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var response = request().GetAwaiter().GetResult();
+                if (!IsTransientFailure(response) || attempt == RetryDelays.Length)
+                {
+                    return response;
+                }
+
+                var reason = GetResultCode(response) is { } resultCode
+                    ? $"Sungrow response {resultCode}"
+                    : "network request";
+
+                response?.Dispose();
+                Alert($"{reason} failed; retrying in {RetryDelays[attempt].TotalSeconds:0} seconds", "Warning");
+                Task.Delay(RetryDelays[attempt], ct).GetAwaiter().GetResult();
+            }
+        }
+
+        private static bool IsTransientFailure(JsonDocument? response)
+        {
+            return response is null || GetResultCode(response) == AbnormalNetworkResultCode;
+        }
+
+        private static string? GetResultCode(JsonDocument? response)
+        {
+            if (response is null)
+            {
+                return null;
+            }
+
+            return response.RootElement.TryGetProperty("result_code", out var resultCode)
+                ? resultCode.GetString()
+                : null;
+        }
+
+        private static bool HasResultData(JsonDocument? response)
+        {
+            return response is not null
+                && response.RootElement.TryGetProperty("result_data", out var resultData)
+                && resultData.ValueKind != JsonValueKind.Null;
+        }
+
         protected override int Execute(CommandContext context, SungrowRunSettings settings, CancellationToken ct)
         {
             var failed = false;
@@ -90,16 +140,25 @@ namespace Sungrow.Data.Commands
             if (listForSungrowProcessed.FindIndex(f => f.Key == currentDateInBelgium.Year && f.D == currentDateInBelgium.DayOfYear) == -1)
                 listForSungrowProcessed.Add((currentDateInBelgium.Year, currentDateInBelgium.DayOfYear, currentDateInBelgiumString, currentDateInBelgium.Date));
 
-            var sungrowLogin = Scraper.LoginAsync().GetAwaiter().GetResult();
+            using var sungrowLogin = RequestWithRetry(Scraper.LoginAsync, ct);
 
-            if (sungrowLogin != default)
+            if (HasResultData(sungrowLogin))
             {
-                var token = sungrowLogin.RootElement.GetProperty("result_data").GetProperty("token").GetString();
+                var token = sungrowLogin!.RootElement.GetProperty("result_data").GetProperty("token").GetString();
                 var user_id = sungrowLogin.RootElement.GetProperty("result_data").GetProperty("user_id").GetString();
+                var requestedData = false;
 
                 foreach (var item in listForSungrowProcessed)
                 {
-                    var sungrowData = Scraper.GetData(new Dictionary<string, string>() { { "token", token! }, { "user_id", user_id! } }, item.Item3).GetAwaiter().GetResult();
+                    if (requestedData)
+                    {
+                        Task.Delay(RequestInterval, ct).GetAwaiter().GetResult();
+                    }
+
+                    requestedData = true;
+                    using var sungrowData = RequestWithRetry(
+                        () => Scraper.GetData(new Dictionary<string, string>() { { "token", token! }, { "user_id", user_id! } }, item.Item3),
+                        ct);
 
                     if (sungrowData != default)
                     {
@@ -109,7 +168,15 @@ namespace Sungrow.Data.Commands
                         var result_data = sungrowData.RootElement.GetProperty("result_data");
                         if (result_data.ValueKind == JsonValueKind.Null)
                         {
-                            Alert($"({sungrowData.RootElement.GetProperty("result_code").GetString()}) {sungrowData.RootElement.GetProperty("result_msg").GetString()}", "Warning");
+                            var resultCode = sungrowData.RootElement.GetProperty("result_code").GetString();
+                            Alert($"({resultCode}) {sungrowData.RootElement.GetProperty("result_msg").GetString()}", "Warning");
+
+                            if (resultCode == AbnormalNetworkResultCode)
+                            {
+                                Alert("Sungrow is temporarily unavailable; remaining dates will be retried by the next scheduled run", "Warning");
+                                break;
+                            }
+
                             failed = true;
                         }
                         else
@@ -144,18 +211,26 @@ namespace Sungrow.Data.Commands
 
                             var newQ = new QuarterData(d.Q.C, d.Q.I, d.Q.G, P2, d.Q.WRT, d.Q.WOT, d.Q.WP);
 
-                            value[idx] = new BarChartData(d.D, production, d.U, d.I, d.J, item.Item4 >= currentDateInBelgium.Date.Minus(Period.FromDays(5)) ? false : true, d.MS, d.M, d.AS, newQ, d.C, d.SRS);
+                            value[idx] = new BarChartData(d.D, production, d.U, d.I, d.J, item.Item4 == currentDateInBelgium.Date ? false : true, d.MS, d.M, d.AS, newQ, d.C, d.SRS);
                         }
                     }
                     else
                     {
                         Alert("No Sungrow To Process", "Warning");
+                        failed = true;
+                        break;
                     }
                 }
             }
             else
             {
-                Alert("Could not login into Sungrow", "Warning");
+                var resultCode = GetResultCode(sungrowLogin);
+                Alert($"Could not login into Sungrow{(resultCode is null ? string.Empty : $" ({resultCode})")}", "Warning");
+
+                if (resultCode != AbnormalNetworkResultCode)
+                {
+                    failed = true;
+                }
             }
 
             DetectAnomaly(data!);
