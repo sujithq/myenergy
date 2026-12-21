@@ -76,7 +76,17 @@ namespace Sungrow.Data.Commands
             {
                 ct.ThrowIfCancellationRequested();
 
-                var response = request().GetAwaiter().GetResult();
+                JsonDocument? response;
+                try
+                {
+                    response = request().GetAwaiter().GetResult();
+                }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    response = null;
+                }
+
                 if (!IsTransientFailure(response) || attempt == RetryDelays.Length)
                 {
                     return response;
